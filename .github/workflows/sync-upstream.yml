@@ -16,41 +16,80 @@ jobs:
   sync:
     if: github.repository == 'linkcomtech/spandsp' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:
           ref: master
           fetch-depth: 0
 
-      - name: Merge freeswitch/spandsp into master
+      - name: Sync and verify all upstream branches
         shell: bash
         run: |
           set -euo pipefail
-          git fetch --no-tags https://github.com/freeswitch/spandsp.git refs/heads/master
-          upstream=$(git rev-parse FETCH_HEAD)
-          if git merge-base --is-ancestor "$upstream" HEAD; then
-            echo "Already up to date with upstream at $upstream." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          if ! git merge --no-ff --no-commit "$upstream"; then
-            echo '::error::Merge failed. Resolve conflicts manually. No changes were pushed.'
-            git diff --name-only --diff-filter=U
-            git merge --abort || true
-            exit 1
-          fi
+          git fetch --no-tags origin 'refs/heads/*:refs/local-copy/*'
+          git fetch --no-tags https://github.com/freeswitch/spandsp.git 'refs/heads/*:refs/source/*'
+          git show-ref --verify --quiet refs/source/master
+          git show-ref --verify --quiet refs/local-copy/master
 
-          # Workflow edits require separate review and permissions on GitHub.
-          if ! git diff --cached --quiet -- .github/workflows; then
-            echo '::warning::Kept local Actions workflows. Review the upstream workflow changes in the run summary.'
-            echo '### Workflow changes requiring manual review' >> "$GITHUB_STEP_SUMMARY"
-            git diff --cached --name-status -- .github/workflows >> "$GITHUB_STEP_SUMMARY"
-            git restore --source=HEAD --staged --worktree -- .github/workflows
-          fi
+          empty=$(git mktree </dev/null)
+          git for-each-ref --format='%(objectname) %(refname:strip=2)' refs/source/ > "$RUNNER_TEMP/heads"
+          updates=()
+          created=0
+          changed=0
+          total=0
+          while read -r tip name; do
+            total=$((total+1))
+            ref="refs/heads/$name"
+            keep=$empty
+            parents=(-p "$tip")
+            tree=$(git rev-parse "$tip^{tree}")
+            if old=$(git rev-parse --verify --quiet "refs/local-copy/$name"); then
+              if git merge-base --is-ancestor "$tip" "$old"; then
+                continue
+              fi
+              keep=$old
+              if ! git merge-base --is-ancestor "$old" "$tip"; then
+                if ! tree=$(git merge-tree --write-tree "$old" "$tip"); then
+                  echo "Merge conflict or unrelated history on $ref. Nothing pushed."
+                  exit 1
+                fi
+                parents=(-p "$old" -p "$tip")
+              fi
+              changed=$((changed+1))
+            else
+              created=$((created+1))
+            fi
 
-          git commit -m "Sync freeswitch/spandsp master at $upstream"
-          git push origin HEAD:refs/heads/master
-          echo "Merged upstream through $upstream into master." >> "$GITHUB_STEP_SUMMARY"
+            # Keep local Actions definitions. Never install workflows from upstream.
+            if ! git diff --quiet "$keep" "$tree" -- .github/workflows; then
+              git read-tree "$tree"
+              git restore --source="$keep" --staged -- .github/workflows
+              tree=$(git write-tree)
+              echo "Review upstream workflow changes on $ref"
+            fi
+            commit=$tip
+            if (( ${#parents[@]} > 2 )) || [[ $tree != "$(git rev-parse "$tip^{tree}")" ]]; then
+              commit=$(git commit-tree "$tree" "${parents[@]}" -m "Sync upstream at $tip")
+            fi
+            updates+=("$commit:$ref")
+          done < "$RUNNER_TEMP/heads"
+
+          if (( ${#updates[@]} )); then
+            git push --atomic origin "${updates[@]}"
+          fi
+          git fetch --no-tags origin 'refs/heads/*:refs/verified/*'
+          exact=0
+          while read -r tip name; do
+            dest="refs/verified/$name"
+            git merge-base --is-ancestor "$tip" "$dest"
+            if git diff --quiet "$tip" "$dest" -- . ':(exclude).github/workflows'; then
+              exact=$((exact+1))
+            else
+              echo "Local differences preserved on refs/heads/$name"
+            fi
+          done < "$RUNNER_TEMP/heads"
+          echo "Verified $total upstream branches. Created $created, updated $changed. Matching source trees excluding Actions workflows: $exact." >> "$GITHUB_STEP_SUMMARY"
+          echo "Source master: $(git rev-parse refs/source/master)" >> "$GITHUB_STEP_SUMMARY"
