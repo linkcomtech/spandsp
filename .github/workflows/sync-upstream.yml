@@ -1,0 +1,56 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '7 9 * * *' # Daily at 09:07 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-master
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'linkcomtech/spandsp' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Merge freeswitch/spandsp into master
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/freeswitch/spandsp.git refs/heads/master
+          upstream=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+            echo "Already up to date with upstream at $upstream." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git merge --no-ff --no-commit "$upstream"; then
+            echo '::error::Merge failed. Resolve conflicts manually. No changes were pushed.'
+            git diff --name-only --diff-filter=U
+            git merge --abort || true
+            exit 1
+          fi
+
+          # Workflow edits require separate review and permissions on GitHub.
+          if ! git diff --cached --quiet -- .github/workflows; then
+            echo '::warning::Kept local Actions workflows. Review the upstream workflow changes in the run summary.'
+            echo '### Workflow changes requiring manual review' >> "$GITHUB_STEP_SUMMARY"
+            git diff --cached --name-status -- .github/workflows >> "$GITHUB_STEP_SUMMARY"
+            git restore --source=HEAD --staged --worktree -- .github/workflows
+          fi
+
+          git commit -m "Sync freeswitch/spandsp master at $upstream"
+          git push origin HEAD:refs/heads/master
+          echo "Merged upstream through $upstream into master." >> "$GITHUB_STEP_SUMMARY"
